@@ -10,7 +10,6 @@ import math
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
-from pathlib import Path
 from statistics import median
 from typing import Any
 
@@ -18,9 +17,14 @@ import pandas as pd
 import requests
 import structlog
 
+from supabase_repository import (
+    MonitorRepository,
+    RepositoryError,
+    SupabaseRepository,
+    SupabaseSettings,
+)
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA_DIR = ROOT / "data" / "cloud_cds_monitor"
+
 DEFAULT_RECOVERY_RATE = 0.40
 DEFAULT_TIMEOUT_SECONDS = 30.0
 LCH_BASE_URL = (
@@ -47,8 +51,9 @@ class IssuerConfig:
     symbol: str
     company: str
     cloud_label: str
-    lch_name: str
+    lch_name: str | None
     peer_type: str = "cloud"
+    fixed_rate_bps: float = 100.0
 
 
 ISSUERS = (
@@ -56,8 +61,24 @@ ISSUERS = (
     IssuerConfig("AMZN", "Amazon", "AWS", "AMAZON.COM, INC."),
     IssuerConfig("MSFT", "Microsoft", "Azure", "MICROSOFT CORPORATION"),
     IssuerConfig("GOOGL", "Alphabet", "Google Cloud", "ALPHABET INC."),
-    IssuerConfig("META", "Meta", "AI hyperscaler reference", "META PLATFORMS, INC.", "reference"),
+    IssuerConfig(
+        "META",
+        "Meta",
+        "AI hyperscaler reference",
+        "META PLATFORMS, INC.",
+        peer_type="reference",
+    ),
+    IssuerConfig(
+        "CRWV",
+        "CoreWeave",
+        "AI cloud",
+        "COREWEAVE, INC.",
+        fixed_rate_bps=500.0,
+    ),
+    IssuerConfig("SPCX", "SpaceX", "AI infrastructure reference", None, peer_type="stock_only"),
+    IssuerConfig("NBIS", "Nebius Group", "AI infrastructure", None, peer_type="stock_only"),
 )
+CDS_ISSUERS = tuple(issuer for issuer in ISSUERS if issuer.lch_name is not None)
 
 
 @dataclass(frozen=True)
@@ -130,9 +151,9 @@ class AlertSnapshot:
 class UpdateResult:
     generated_at: str
     cds_valuation_date: str
-    cds_history_path: str
-    stock_history_path: str
-    latest_path: str
+    cds_history_table: str
+    stock_history_table: str
+    monitor_snapshots_table: str
     issuer_count: int
     alert_count: int
 
@@ -149,13 +170,8 @@ class PricingModelError(CloudMonitorError):
     """Raised when a settlement price cannot be converted by the local model."""
 
 
-class RepositoryError(CloudMonitorError):
-    """Raised when local monitor history cannot be read or written."""
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="Directory for CSV and JSON outputs.")
     parser.add_argument(
         "--recovery-rate",
         type=float,
@@ -185,6 +201,8 @@ def parse_args() -> argparse.Namespace:
 
 def configure_logging(level: str) -> None:
     logging.basicConfig(level=getattr(logging, level), format="%(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
             structlog.processors.add_log_level,
@@ -266,6 +284,8 @@ def extract_lch_rows(payload: Any) -> list[dict[str, Any]]:
 
 
 def select_five_year_contract(rows: list[dict[str, Any]], issuer: IssuerConfig) -> dict[str, Any]:
+    if issuer.lch_name is None:
+        raise DataSourceError(f"no public LCH CDS mapping configured for {issuer.symbol}")
     candidates = [
         row
         for row in rows
@@ -273,7 +293,7 @@ def select_five_year_contract(rows: list[dict[str, Any]], issuer: IssuerConfig) 
         and str(row.get("Tier", "")).upper() == "SNRFOR"
         and str(row.get("Doc Clause", "")).upper() == "XR14"
         and str(row.get("Contractual Definitions", "")) == "ISDA2014Credit"
-        and float(row.get("Fixed Rate", 0)) == 100.0
+        and float(row.get("Fixed Rate", 0)) == issuer.fixed_rate_bps
     ]
     if not candidates:
         raise DataSourceError(f"no standard North American 5Y CDS candidates found for {issuer.symbol}")
@@ -567,31 +587,196 @@ def compute_alert(
     )
 
 
-def upsert_csv(path: Path, new_rows: pd.DataFrame, key_columns: list[str], sort_columns: list[str]) -> pd.DataFrame:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = pd.DataFrame()
-    if path.exists():
-        try:
-            existing = pd.read_csv(path)
-        except (OSError, pd.errors.ParserError) as exc:
-            raise RepositoryError(f"cannot read {path}: {exc}") from exc
-    combined = pd.concat([existing, new_rows], ignore_index=True)
-    combined = combined.drop_duplicates(subset=key_columns, keep="last").sort_values(sort_columns)
-    try:
-        combined.to_csv(path, index=False)
-    except OSError as exc:
-        raise RepositoryError(f"cannot write {path}: {exc}") from exc
-    return combined
+def _cds_snapshot_from_row(row: pd.Series) -> CdsSnapshot:
+    valuation_date = pd.Timestamp(row["valuation_date"]).date().isoformat()
+    maturity = pd.Timestamp(row["maturity"]).date().isoformat()
+    return CdsSnapshot(
+        valuation_date=valuation_date,
+        fetched_at=str(row["fetched_at"]),
+        symbol=str(row["symbol"]),
+        company=str(row["company"]),
+        cloud_label=str(row["cloud_label"]),
+        lch_name=str(row["lch_name"]),
+        lch_ticker=str(row["lch_ticker"]),
+        tier=str(row["tier"]),
+        doc_clause=str(row["doc_clause"]),
+        contractual_definitions=str(row["contractual_definitions"]),
+        fixed_rate_bps=float(row["fixed_rate_bps"]),
+        maturity=maturity,
+        maturity_years=float(row["maturity_years"]),
+        settlement_price=float(row["settlement_price"]),
+        risk_free_rate=float(row["risk_free_rate"]),
+        risk_free_rate_status=str(row["risk_free_rate_status"]),
+        recovery_rate=float(row["recovery_rate"]),
+        implied_hazard_rate=float(row["implied_hazard_rate"]),
+        implied_pd_to_maturity=float(row["implied_pd_to_maturity"]),
+        implied_spread_bps=float(row["implied_spread_bps"]),
+        cdx_ig_implied_spread_bps=float(row["cdx_ig_implied_spread_bps"]),
+        source_url=str(row["source_url"]),
+        model_name=str(row["model_name"]),
+    )
 
 
-def write_latest_json(
-    path: Path,
+def build_historical_alerts(
+    cds_history: pd.DataFrame,
+    stock_history: pd.DataFrame,
+) -> pd.DataFrame:
+    """Recompute risk snapshots using only data available on each CDS valuation date."""
+    output_columns = [
+        "valuation_date",
+        "as_of",
+        "symbol",
+        "score",
+        "level",
+        "crash_warning",
+        "implied_spread_bps",
+        "implied_pd_pct",
+        "cdx_ratio",
+        "peer_ratio",
+        "cds_change_5d_bps",
+        "stock_return_1d_pct",
+        "stock_return_5d_pct",
+        "stock_drawdown_20d_pct",
+        "price_date",
+        "close",
+        "volatility_20d_pct",
+        "reasons",
+    ]
+    if cds_history.empty or stock_history.empty:
+        return pd.DataFrame(columns=output_columns)
+
+    cds = cds_history.copy()
+    stocks = stock_history.copy()
+    cds["valuation_date"] = pd.to_datetime(cds["valuation_date"], errors="coerce")
+    stocks["date"] = pd.to_datetime(stocks["date"], errors="coerce")
+    if cds["valuation_date"].isna().any() or stocks["date"].isna().any():
+        raise ValueError("historical risk input contains invalid dates")
+    stock_metrics_history = build_stock_pressure_history(stocks)
+    stock_metrics_by_symbol = {
+        str(symbol): history.sort_values("date")
+        for symbol, history in stock_metrics_history.groupby("symbol", sort=False)
+    }
+
+    peer_symbols = {
+        issuer.symbol
+        for issuer in CDS_ISSUERS
+        if issuer.symbol != "ORCL" and issuer.peer_type == "cloud"
+    }
+    records: list[dict[str, Any]] = []
+    for valuation_date, daily_cds in cds.groupby("valuation_date", sort=True):
+        peer_spreads = daily_cds.loc[
+            daily_cds["symbol"].isin(peer_symbols),
+            "implied_spread_bps",
+        ].astype(float)
+        if peer_spreads.empty:
+            peer_spreads = daily_cds["implied_spread_bps"].astype(float)
+        peer_median = median(peer_spreads.tolist())
+        cds_to_date = cds[cds["valuation_date"] <= valuation_date]
+
+        for _, row in daily_cds.iterrows():
+            symbol = str(row["symbol"])
+            symbol_history = stock_metrics_by_symbol.get(symbol)
+            if symbol_history is None:
+                continue
+            available_metrics = symbol_history[symbol_history["date"] <= valuation_date]
+            if available_metrics.empty:
+                continue
+            latest_metrics = available_metrics.iloc[-1]
+            stock_metrics = StockMetrics(
+                symbol=symbol,
+                price_date=pd.Timestamp(latest_metrics["date"]).date().isoformat(),
+                close=float(latest_metrics["close"]),
+                return_1d_pct=float(latest_metrics["return_1d_pct"]),
+                return_5d_pct=float(latest_metrics["return_5d_pct"]),
+                return_20d_pct=float(latest_metrics["return_20d_pct"]),
+                drawdown_20d_pct=float(latest_metrics["drawdown_20d_pct"]),
+                volatility_20d_pct=float(latest_metrics["volatility_20d_pct"]),
+            )
+            snapshot = _cds_snapshot_from_row(row)
+            alert = compute_alert(
+                snapshot,
+                stock_metrics,
+                peer_median,
+                recent_cds_change(cds_to_date, symbol),
+            )
+            records.append(
+                {
+                    **asdict(alert),
+                    "valuation_date": valuation_date,
+                    "as_of": pd.Timestamp(alert.as_of),
+                    "price_date": pd.Timestamp(stock_metrics.price_date),
+                    "close": stock_metrics.close,
+                    "volatility_20d_pct": stock_metrics.volatility_20d_pct,
+                    "reasons": list(alert.reasons),
+                }
+            )
+
+    if not records:
+        return pd.DataFrame(columns=output_columns)
+    return pd.DataFrame(records)[output_columns].sort_values(["valuation_date", "symbol"])
+
+
+def build_stock_pressure_history(stock_history: pd.DataFrame) -> pd.DataFrame:
+    """Calculate the daily equity-pressure component used by the alert model."""
+    output_columns = [
+        "date",
+        "symbol",
+        "close",
+        "return_1d_pct",
+        "return_5d_pct",
+        "return_20d_pct",
+        "drawdown_20d_pct",
+        "volatility_20d_pct",
+        "pressure_score",
+    ]
+    if stock_history.empty:
+        return pd.DataFrame(columns=output_columns)
+    required_columns = {"date", "symbol", "close"}
+    missing = sorted(required_columns - set(stock_history.columns))
+    if missing:
+        raise ValueError(f"stock history is missing required columns: {', '.join(missing)}")
+
+    symbol_frames: list[pd.DataFrame] = []
+    for symbol, rows in stock_history.groupby("symbol", sort=True):
+        history = rows.copy()
+        history["date"] = pd.to_datetime(history["date"], errors="coerce")
+        history["close"] = pd.to_numeric(history["close"], errors="coerce")
+        history = history.dropna(subset=["date", "close"]).sort_values("date")
+        history = history.drop_duplicates("date", keep="last")
+        if history.empty:
+            continue
+
+        closes = history["close"].astype(float)
+        daily_returns = closes.pct_change()
+        history["return_1d_pct"] = daily_returns.mul(100.0).fillna(0.0)
+        history["return_5d_pct"] = closes.pct_change(periods=5).mul(100.0).fillna(0.0)
+        history["return_20d_pct"] = closes.pct_change(periods=20).mul(100.0).fillna(0.0)
+        rolling_high = closes.rolling(window=20, min_periods=1).max()
+        history["drawdown_20d_pct"] = (closes / rolling_high - 1.0) * 100.0
+        history["volatility_20d_pct"] = (
+            daily_returns.rolling(window=20, min_periods=2).std(ddof=1) * math.sqrt(252) * 100.0
+        ).fillna(0.0)
+        one_day_pressure = (-history["return_1d_pct"]).clip(lower=0.0).mul(1.5).clip(upper=10.0)
+        five_day_pressure = (-history["return_5d_pct"]).clip(lower=0.0).mul(0.8).clip(upper=10.0)
+        drawdown_pressure = (-history["drawdown_20d_pct"]).clip(lower=0.0).mul(0.5).clip(upper=10.0)
+        history["pressure_score"] = (
+            one_day_pressure + five_day_pressure + drawdown_pressure
+        ).round(2)
+        history["symbol"] = str(symbol)
+        symbol_frames.append(history[output_columns])
+
+    if not symbol_frames:
+        return pd.DataFrame(columns=output_columns)
+    return pd.concat(symbol_frames, ignore_index=True).sort_values(["date", "symbol"])
+
+
+def build_monitor_payload(
     generated_at: str,
     cds_snapshots: list[CdsSnapshot],
     stock_metrics: list[StockMetrics],
     alerts: list[AlertSnapshot],
-) -> None:
-    payload = {
+) -> dict[str, Any]:
+    return {
         "generated_at": generated_at,
         "cds_valuation_date": max(snapshot.valuation_date for snapshot in cds_snapshots),
         "price_date": max(metric.price_date for metric in stock_metrics),
@@ -599,7 +784,7 @@ def write_latest_json(
             "cds_source": LCH_SINGLE_NAME_URL,
             "stock_source": "Yahoo Finance chart endpoint",
             "risk_free_source": FRED_DGS5_URL,
-            "contract": "USD / SNRFOR / XR14 / ISDA2014Credit / 100bp / closest-to-5Y",
+            "contract": "USD / SNRFOR / XR14 / ISDA2014Credit / issuer coupon / closest-to-5Y",
             "model": "flat hazard, quarterly premium/default legs; not official ISDA output",
             "warning": "Risk-neutral PD and alert scores are market-risk indicators, not physical default forecasts.",
         },
@@ -607,11 +792,6 @@ def write_latest_json(
         "stocks": [asdict(metric) for metric in stock_metrics],
         "alerts": [{**asdict(alert), "reasons": list(alert.reasons)} for alert in alerts],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError as exc:
-        raise RepositoryError(f"cannot write {path}: {exc}") from exc
 
 
 async def collect_public_data(
@@ -669,7 +849,10 @@ def build_cds_snapshots(
     fetched_at: str,
     local_fallback_rate: float | None = None,
 ) -> list[CdsSnapshot]:
-    selected_rows = {issuer.symbol: select_five_year_contract(single_rows, issuer) for issuer in ISSUERS}
+    selected_rows = {
+        issuer.symbol: select_five_year_contract(single_rows, issuer)
+        for issuer in CDS_ISSUERS
+    }
     valuation_dates = {parse_lch_date(str(row["Valuation Date"])) for row in selected_rows.values()}
     if len(valuation_dates) != 1:
         raise DataSourceError(f"issuer valuation dates do not agree: {sorted(valuation_dates)}")
@@ -691,7 +874,7 @@ def build_cds_snapshots(
     )
 
     snapshots: list[CdsSnapshot] = []
-    for issuer in ISSUERS:
+    for issuer in CDS_ISSUERS:
         row = selected_rows[issuer.symbol]
         maturity = parse_lch_date(str(row["Maturity"]))
         maturity_years = years_between(valuation_date, maturity)
@@ -733,7 +916,7 @@ def build_cds_snapshots(
 
 
 async def run_update(
-    data_dir: Path,
+    repository: MonitorRepository,
     recovery_rate: float,
     timeout_seconds: float,
     stock_range: str,
@@ -743,15 +926,7 @@ async def run_update(
 
     generated_at = datetime.now(tz=UTC).isoformat()
     single_rows, index_rows, fred_csv, stock_frames = await collect_public_data(timeout_seconds, stock_range)
-    cds_history_path = data_dir / "cds_history.csv"
-    local_fallback_rate: float | None = None
-    if cds_history_path.exists():
-        try:
-            existing_cds = pd.read_csv(cds_history_path)
-        except (OSError, pd.errors.ParserError) as exc:
-            raise RepositoryError(f"cannot read {cds_history_path}: {exc}") from exc
-        if not existing_cds.empty and "risk_free_rate" in existing_cds.columns:
-            local_fallback_rate = float(existing_cds.iloc[-1]["risk_free_rate"])
+    local_fallback_rate = await asyncio.to_thread(repository.get_latest_risk_free_rate)
     cds_snapshots = build_cds_snapshots(
         single_rows,
         index_rows,
@@ -761,29 +936,20 @@ async def run_update(
         local_fallback_rate,
     )
 
-    stock_history_path = data_dir / "stock_history.csv"
-    latest_path = data_dir / "latest.json"
-    cds_new = pd.DataFrame([asdict(snapshot) for snapshot in cds_snapshots])
+    cds_rows = [asdict(snapshot) for snapshot in cds_snapshots]
     stock_new = pd.concat(stock_frames, ignore_index=True)
-    cds_history = upsert_csv(
-        cds_history_path,
-        cds_new,
-        key_columns=["valuation_date", "symbol"],
-        sort_columns=["valuation_date", "symbol"],
-    )
-    stock_history = upsert_csv(
-        stock_history_path,
-        stock_new,
-        key_columns=["date", "symbol"],
-        sort_columns=["date", "symbol"],
-    )
+    stock_rows = stock_new.to_dict(orient="records")
+    await asyncio.to_thread(repository.upsert_cds_history, cds_rows)
+    await asyncio.to_thread(repository.upsert_stock_history, stock_rows)
+    cds_history = pd.DataFrame(await asyncio.to_thread(repository.fetch_cds_history))
 
-    stock_metrics = [calculate_stock_metrics(stock_history, issuer.symbol) for issuer in ISSUERS]
+    stock_metrics = [calculate_stock_metrics(stock_new, issuer.symbol) for issuer in ISSUERS]
     metric_by_symbol = {metric.symbol: metric for metric in stock_metrics}
+    issuer_by_symbol = {issuer.symbol: issuer for issuer in CDS_ISSUERS}
     cloud_peer_spreads = [
         snapshot.implied_spread_bps
         for snapshot in cds_snapshots
-        if snapshot.symbol != "ORCL" and next(i for i in ISSUERS if i.symbol == snapshot.symbol).peer_type == "cloud"
+        if snapshot.symbol != "ORCL" and issuer_by_symbol[snapshot.symbol].peer_type == "cloud"
     ]
     peer_median = median(cloud_peer_spreads)
     alerts = [
@@ -795,22 +961,24 @@ async def run_update(
         )
         for snapshot in cds_snapshots
     ]
-    write_latest_json(latest_path, generated_at, cds_snapshots, stock_metrics, alerts)
+    payload = build_monitor_payload(generated_at, cds_snapshots, stock_metrics, alerts)
+    await asyncio.to_thread(repository.upsert_monitor_snapshot, payload)
 
     return UpdateResult(
         generated_at=generated_at,
         cds_valuation_date=max(snapshot.valuation_date for snapshot in cds_snapshots),
-        cds_history_path=str(cds_history_path),
-        stock_history_path=str(stock_history_path),
-        latest_path=str(latest_path),
+        cds_history_table=repository.cds_history_table,
+        stock_history_table=repository.stock_history_table,
+        monitor_snapshots_table=repository.monitor_snapshots_table,
         issuer_count=len(cds_snapshots),
         alert_count=sum(alert.level in ("high", "critical") for alert in alerts),
     )
 
 
 async def main_async(args: argparse.Namespace) -> int:
+    repository = SupabaseRepository(SupabaseSettings.from_env())
     result = await run_update(
-        data_dir=args.data_dir,
+        repository=repository,
         recovery_rate=args.recovery_rate,
         timeout_seconds=args.timeout_seconds,
         stock_range=args.stock_range,
@@ -824,8 +992,8 @@ def main() -> int:
     configure_logging(args.log_level)
     try:
         return asyncio.run(main_async(args))
-    except (CloudMonitorError, ValueError, OSError) as exc:
-        LOGGER.error("cloud_cds_update_failed", error=str(exc), error_type=type(exc).__name__)
+    except (CloudMonitorError, RepositoryError, ValueError, OSError) as exc:
+        LOGGER.exception("cloud_cds_update_failed", error=str(exc), error_type=type(exc).__name__)
         return 1
 
 

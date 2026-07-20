@@ -1,0 +1,22 @@
+version: 1
+
+scheduler:
+  timezone: Asia/Shanghai
+  poll_interval_seconds: 30
+  run_on_startup: false
+  jobs:
+    - name: weekday_morning_update
+      enabled: true
+      days:
+        - monday
+        - tuesday
+        - wednesday
+        - thursday
+        - friday
+      at: "09:00"
+
+update:
+  recovery_rate: 0.40
+  timeout_seconds: 30.0
+  stock_range: 1y
+  log_level: INFO

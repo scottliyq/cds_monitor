@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 """Interactive Streamlit dashboard for the free cloud-provider CDS monitor."""
 
-import json
-import subprocess
-import sys
-from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -13,26 +9,37 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from update_cloud_cds_monitor import (
-    DEFAULT_DATA_DIR,
-    ISSUERS,
+    DataSourceError,
     PricingModelError,
+    build_historical_alerts,
+    build_stock_pressure_history,
     imply_credit_metrics,
 )
+from supabase_repository import SupabaseMonitorRepository, load_ui_settings
 
 
-ROOT = Path(__file__).resolve().parents[1]
 COLORS = {
     "ORCL": "#ef5b5b",
     "AMZN": "#f59e0b",
     "MSFT": "#3b82f6",
     "GOOGL": "#10b981",
     "META": "#8b5cf6",
+    "CRWV": "#ec4899",
+    "SPCX": "#06b6d4",
+    "NBIS": "#a3e635",
 }
 LEVEL_LABELS = {
     "low": "🟢 低",
     "watch": "🟡 观察",
     "high": "🟠 高",
     "critical": "🔴 严重",
+}
+HISTORY_WINDOWS = {
+    "1个月": 31,
+    "3个月": 93,
+    "6个月": 186,
+    "1年": 370,
+    "全部": None,
 }
 
 
@@ -59,16 +66,14 @@ st.markdown(
 
 
 @st.cache_data(ttl=300)
-def load_monitor_data(data_dir_text: str) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    data_dir = Path(data_dir_text)
-    cds_path = data_dir / "cds_history.csv"
-    stock_path = data_dir / "stock_history.csv"
-    latest_path = data_dir / "latest.json"
-    if not cds_path.exists() or not stock_path.exists() or not latest_path.exists():
-        raise FileNotFoundError(f"monitor data not initialized in {data_dir}")
-    cds = pd.read_csv(cds_path)
-    stocks = pd.read_csv(stock_path)
-    latest = json.loads(latest_path.read_text(encoding="utf-8"))
+def load_monitor_data() -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    settings = load_ui_settings()
+    repository = SupabaseMonitorRepository(settings)
+    cds, stocks, latest = repository.load_monitor_data()
+    if cds.empty or stocks.empty or not latest:
+        raise ValueError("Supabase monitor tables do not contain a complete dataset")
+    cds = cds.copy()
+    stocks = stocks.copy()
     cds["valuation_date"] = pd.to_datetime(cds["valuation_date"])
     stocks["date"] = pd.to_datetime(stocks["date"])
     return cds, stocks, latest
@@ -97,9 +102,31 @@ def reprice_history(cds: pd.DataFrame, recovery_rate: float) -> pd.DataFrame:
     return repriced
 
 
-def normalized_stock_prices(stocks: pd.DataFrame, symbols: list[str], lookback_days: int) -> pd.DataFrame:
-    cutoff = stocks["date"].max() - pd.Timedelta(days=lookback_days)
-    selected = stocks[(stocks["symbol"].isin(symbols)) & (stocks["date"] >= cutoff)].copy()
+def filter_history_window(
+    frame: pd.DataFrame,
+    date_column: str,
+    lookback_days: int | None,
+) -> pd.DataFrame:
+    selected = frame.copy()
+    if selected.empty or lookback_days is None:
+        return selected
+    cutoff = selected[date_column].max() - pd.Timedelta(days=lookback_days)
+    return selected[selected[date_column] >= cutoff].copy()
+
+
+def monitored_symbols(cds: pd.DataFrame, stocks: pd.DataFrame) -> list[str]:
+    cds_symbols = set(cds.get("symbol", pd.Series(dtype=str)).dropna().astype(str))
+    stock_symbols = set(stocks.get("symbol", pd.Series(dtype=str)).dropna().astype(str))
+    return sorted(cds_symbols | stock_symbols)
+
+
+def normalized_stock_prices(
+    stocks: pd.DataFrame,
+    symbols: list[str],
+    lookback_days: int | None,
+) -> pd.DataFrame:
+    selected = stocks[stocks["symbol"].isin(symbols)].copy()
+    selected = filter_history_window(selected, "date", lookback_days)
     selected = selected.sort_values(["symbol", "date"])
     selected["normalized"] = selected.groupby("symbol")["close"].transform(lambda values: values / values.iloc[0] * 100.0)
     return selected
@@ -113,34 +140,66 @@ def alert_frame(latest: dict[str, Any]) -> pd.DataFrame:
     return alerts.merge(stocks[["symbol", "close", "price_date", "volatility_20d_pct"]], on="symbol", how="left")
 
 
-def render_refresh_button(data_dir: Path) -> None:
-    if not st.sidebar.button("立即抓取最新公开数据", type="primary", use_container_width=True):
-        return
-    command = [
-        sys.executable,
-        str(ROOT / "scripts" / "update_cloud_cds_monitor.py"),
-        "--data-dir",
-        str(data_dir),
+def latest_risk_frame(risk_history: pd.DataFrame) -> pd.DataFrame:
+    if risk_history.empty:
+        return risk_history.copy()
+    return (
+        risk_history.sort_values(["symbol", "valuation_date"])
+        .groupby("symbol", as_index=False)
+        .tail(1)
+        .reset_index(drop=True)
+    )
+
+
+def risk_trend_summary(risk_history: pd.DataFrame) -> pd.DataFrame:
+    output_columns = [
+        "symbol",
+        "level",
+        "score",
+        "score_delta",
+        "trend",
+        "implied_spread_bps",
+        "cds_change_5d_bps",
+        "stock_drawdown_20d_pct",
+        "price_date",
     ]
-    with st.spinner("正在获取 LCH、FRED 与股票数据…"):
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            st.sidebar.error(f"刷新失败：{exc}")
-            return
-    if completed.returncode != 0:
-        error_text = completed.stderr.strip() or completed.stdout.strip() or "未知错误"
-        st.sidebar.error(f"刷新失败：{error_text[-800:]}")
+    if risk_history.empty:
+        return pd.DataFrame(columns=output_columns)
+
+    rows: list[dict[str, Any]] = []
+    for symbol, history in risk_history.groupby("symbol", sort=True):
+        ordered = history.sort_values("valuation_date")
+        latest = ordered.iloc[-1]
+        score_delta: float | None = None
+        trend = "样本不足"
+        if len(ordered) >= 2:
+            score_delta = float(latest["score"] - ordered.iloc[-2]["score"])
+            if score_delta > 2.0:
+                trend = "↑ 恶化"
+            elif score_delta < -2.0:
+                trend = "↓ 改善"
+            else:
+                trend = "→ 稳定"
+        rows.append(
+            {
+                "symbol": str(symbol),
+                "level": str(latest["level"]),
+                "score": float(latest["score"]),
+                "score_delta": score_delta,
+                "trend": trend,
+                "implied_spread_bps": float(latest["implied_spread_bps"]),
+                "cds_change_5d_bps": latest["cds_change_5d_bps"],
+                "stock_drawdown_20d_pct": float(latest["stock_drawdown_20d_pct"]),
+                "price_date": latest["price_date"],
+            }
+        )
+    return pd.DataFrame(rows, columns=output_columns).sort_values("score", ascending=False)
+
+
+def render_reload_button() -> None:
+    if not st.sidebar.button("重新读取 Supabase", type="primary", use_container_width=True):
         return
     load_monitor_data.clear()
-    st.sidebar.success("数据刷新成功")
     st.rerun()
 
 
@@ -221,6 +280,78 @@ def stock_history_figure(stocks: pd.DataFrame) -> go.Figure:
     return figure
 
 
+def risk_history_figure(history: pd.DataFrame) -> go.Figure:
+    figure = px.line(
+        history.sort_values("valuation_date"),
+        x="valuation_date",
+        y="score",
+        color="symbol",
+        markers=True,
+        color_discrete_map=COLORS,
+        labels={"valuation_date": "CDS估值日", "score": "综合风险分", "symbol": "公司"},
+    )
+    for threshold, color, label in (
+        (30.0, "#facc15", "观察 30"),
+        (50.0, "#fb923c", "高风险 50"),
+        (70.0, "#ef4444", "严重 70"),
+    ):
+        figure.add_hline(
+            y=threshold,
+            line_dash="dot",
+            line_color=color,
+            annotation_text=label,
+            annotation_position="top left",
+        )
+    figure.update_traces(
+        hovertemplate="%{fullData.name}<br>%{x|%Y-%m-%d}<br>风险分 %{y:.1f}<extra></extra>"
+    )
+    figure.update_layout(
+        template="plotly_dark",
+        height=430,
+        margin=dict(l=20, r=20, t=25, b=10),
+        legend_orientation="h",
+        legend_y=1.08,
+        xaxis_title=None,
+        yaxis_title="综合风险分（0–100）",
+        yaxis_range=[0, 100],
+    )
+    return figure
+
+
+def stock_pressure_figure(history: pd.DataFrame) -> go.Figure:
+    figure = px.line(
+        history.sort_values("date"),
+        x="date",
+        y="pressure_score",
+        color="symbol",
+        color_discrete_map=COLORS,
+        labels={"date": "日期", "pressure_score": "股价压力分", "symbol": "公司"},
+    )
+    figure.add_hline(
+        y=20.0,
+        line_dash="dot",
+        line_color="#ef4444",
+        annotation_text="高压力 20",
+        annotation_position="top left",
+    )
+    figure.update_traces(
+        hovertemplate=(
+            "%{fullData.name}<br>%{x|%Y-%m-%d}<br>股价压力 %{y:.1f}<extra></extra>"
+        )
+    )
+    figure.update_layout(
+        template="plotly_dark",
+        height=430,
+        margin=dict(l=20, r=20, t=25, b=10),
+        legend_orientation="h",
+        legend_y=1.08,
+        xaxis_title=None,
+        yaxis_title="股价压力分（0–30）",
+        yaxis_range=[0, 30],
+    )
+    return figure
+
+
 def risk_scatter_figure(current: pd.DataFrame, alerts: pd.DataFrame) -> go.Figure:
     plot_data = current[["symbol", "implied_spread_bps", "implied_pd_to_maturity"]].merge(
         alerts[["symbol", "score", "stock_drawdown_20d_pct", "level"]],
@@ -259,36 +390,46 @@ def render_methodology_expander(latest: dict[str, Any], recovery_rate: float) ->
     with st.expander("数据、模型与限制"):
         st.markdown(
             f"""
-            - CDS：LCH CDSClear 免费日终结算价；合约固定为 USD / SNRFOR / XR14 / ISDA2014Credit / 100bp，选择最接近5年的标准到期。
+            - CDS：LCH CDSClear 免费日终结算价；合约固定为 USD / SNRFOR / XR14 / ISDA2014Credit，按发行人实际固定票息选择最接近5年的标准到期。
             - 概率模型：季度 premium/default leg、平坦风险强度、当前回收率假设 **{recovery_rate:.0%}**；这是透明近似模型，不是官方 ISDA pricer 输出。
-            - 股票：Yahoo Finance 免费日线；无 SLA，发生缺失时页面保留上一份本地历史。
-            - 预警：信用水平、相对同行、CDS变化、1D/5D跌幅和20D回撤的联合评分。它衡量压力共振，不证明 CDS 导致股价下跌。
-            - 免费 LCH 页面只稳定提供当前快照，因此 CDS 趋势从本脚本首次运行开始积累。当前共 **{len(latest.get('cds', []))}** 个发行人。
+            - 股票：Yahoo Finance 免费日线；无 SLA，发生缺失时页面继续展示 Supabase 中最近一次成功同步的历史。
+            - 历史风险：每个 CDS 估值日只使用当日及之前的股票数据重算，避免未来数据影响历史判断。
+            - 预警：信用水平、相对同行、CDS变化、1D/5D跌幅和20D回撤的联合评分。股价压力分是其中0–30分的权益部分。它衡量压力共振，不证明 CDS 导致股价下跌。
+            - 免费 LCH 页面只稳定提供当前快照，因此 CDS 趋势从本脚本首次运行开始积累。当前覆盖 **{len(latest.get('cds', []))}** 个 CDS 发行人、**{len(latest.get('stocks', []))}** 只股票；无公开 CDS 的标的仅展示股票压力。
             """
         )
 
 
 def main() -> None:
-    data_dir = DEFAULT_DATA_DIR
     with st.sidebar:
         st.header("监控参数")
-        recovery_rate = st.slider("违约回收率", min_value=0.20, max_value=0.60, value=0.40, step=0.05)
-        lookback_label = st.select_slider("股价观察窗口", options=("1个月", "3个月", "6个月", "1年"), value="6个月")
-        default_symbols = [issuer.symbol for issuer in ISSUERS]
-        symbols = st.multiselect("公司", default_symbols, default=default_symbols)
-        st.caption("CDS 数据通常比美股收盘晚1–2个工作日发布。")
-        render_refresh_button(data_dir)
+        render_reload_button()
 
     try:
-        cds_raw, stocks, latest = load_monitor_data(str(data_dir))
-        cds = reprice_history(cds_raw, recovery_rate)
-    except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError, PricingModelError) as exc:
-        st.error(f"看板数据不可用：{exc}")
-        st.code(
-            "source $(conda info --base)/etc/profile.d/conda.sh && conda activate py312aiproxy "
-            "&& python scripts/update_cloud_cds_monitor.py",
-            language="bash",
+        cds_raw, stocks, latest = load_monitor_data()
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        st.error("看板无法从 Supabase 读取数据。请检查 Supabase 配置、migration 和后台同步状态。")
+        st.caption(f"错误类型：{type(exc).__name__}")
+        st.stop()
+
+    default_symbols = monitored_symbols(cds_raw, stocks)
+    with st.sidebar:
+        recovery_rate = st.slider("违约回收率", min_value=0.20, max_value=0.60, value=0.40, step=0.05)
+        lookback_label = st.select_slider(
+            "历史观察窗口",
+            options=tuple(HISTORY_WINDOWS),
+            value="6个月",
         )
+        symbols = st.multiselect("公司", default_symbols, default=default_symbols)
+        st.caption("CDS 数据通常比美股收盘晚1–2个工作日发布。")
+        st.caption(f"Supabase 数据更新时间：{latest.get('generated_at', '—')}")
+
+    try:
+        cds = reprice_history(cds_raw, recovery_rate)
+        risk_history = build_historical_alerts(cds, stocks)
+        stock_pressure = build_stock_pressure_history(stocks)
+    except (DataSourceError, KeyError, ValueError, PricingModelError) as exc:
+        st.error(f"Supabase 历史数据无法完成风险重算：{exc}")
         st.stop()
 
     if not symbols:
@@ -297,48 +438,147 @@ def main() -> None:
 
     current_date = cds["valuation_date"].max()
     current = cds[(cds["valuation_date"] == current_date) & (cds["symbol"].isin(symbols))].copy()
-    alerts = alert_frame(latest)
+    alerts = latest_risk_frame(risk_history)
+    if alerts.empty:
+        alerts = alert_frame(latest)
     alerts = alerts[alerts["symbol"].isin(symbols)]
     alert_lookup = alerts.set_index("symbol").to_dict("index") if not alerts.empty else {}
+    lookback_days = HISTORY_WINDOWS[lookback_label]
+    selected_history_all = cds[cds["symbol"].isin(symbols)].copy()
+    selected_history = filter_history_window(selected_history_all, "valuation_date", lookback_days)
+    selected_risk_history = risk_history[risk_history["symbol"].isin(symbols)].copy()
+    selected_risk_history = filter_history_window(
+        selected_risk_history,
+        "valuation_date",
+        lookback_days,
+    )
+    selected_stock_pressure = stock_pressure[stock_pressure["symbol"].isin(symbols)].copy()
+    selected_stock_pressure = filter_history_window(
+        selected_stock_pressure,
+        "date",
+        lookback_days,
+    )
+    cds_symbols = set(cds["symbol"].dropna().astype(str))
+    stock_only_symbols = sorted(set(symbols) - cds_symbols)
 
     st.title("Cloud Credit Radar")
-    st.caption("免费 CDS × 股价压力监控 · Oracle / AWS / Azure / Google Cloud / Meta 参考")
+    st.caption("免费 CDS × 股价压力监控 · Hyperscaler / AI Cloud / AI Infrastructure")
     st.markdown(
         f'<span class="data-pill">CDS {current_date.date().isoformat()}</span>'
         f'<span class="data-pill">股价 {latest.get("price_date", "—")}</span>'
-        f'<span class="data-pill">回收率 {recovery_rate:.0%}</span>',
+        f'<span class="data-pill">回收率 {recovery_rate:.0%}</span>'
+        f'<span class="data-pill">CDS历史 {selected_history_all["valuation_date"].nunique()} 个估值日</span>'
+        f'<span class="data-pill">股票历史 {stocks["date"].nunique()} 个交易日</span>',
         unsafe_allow_html=True,
     )
 
+    if stock_only_symbols:
+        st.info(
+            f"{', '.join(stock_only_symbols)} 当前无 LCH 公开单名 CDS，仅展示股价历史与压力分析；"
+            "不会生成 CDS、违约概率或综合信用风险分。"
+        )
+
     st.subheader("当前风险总览")
     ordered_current = list(current.sort_values("implied_spread_bps", ascending=False).itertuples(index=False))
-    metric_columns = st.columns(len(ordered_current))
-    for column, row in zip(metric_columns, ordered_current, strict=True):
-        with column:
-            alert = alert_lookup.get(row.symbol, {})
-            level = LEVEL_LABELS.get(str(alert.get("level", "low")), "⚪ 未知")
-            stock_5d = float(alert.get("stock_return_5d_pct", 0.0))
-            st.metric(
-                f"{level} · {row.symbol}",
-                f"{row.implied_spread_bps:.0f} bp",
-                f"{stock_5d:+.1f}% 股价5D · PD {row.implied_pd_to_maturity:.1%}",
-                border=True,
+    if not ordered_current:
+        st.caption("所选标的没有公开 CDS，当前仅提供下方股价压力与相对表现。")
+    else:
+        metric_columns = st.columns(len(ordered_current))
+        for column, row in zip(metric_columns, ordered_current, strict=True):
+            with column:
+                alert = alert_lookup.get(row.symbol, {})
+                level = LEVEL_LABELS.get(str(alert.get("level", "low")), "⚪ 未知")
+                stock_5d = float(alert.get("stock_return_5d_pct", 0.0))
+                risk_score = float(alert.get("score", 0.0))
+                st.metric(
+                    f"{level} · {row.symbol}",
+                    f"{row.implied_spread_bps:.0f} bp",
+                    f"{stock_5d:+.1f}% 股价5D · 风险 {risk_score:.0f}",
+                    border=True,
+                )
+
+        left, right = st.columns((1.05, 0.95))
+        with left:
+            with st.container(border=True):
+                st.subheader("谁的信用保护最贵？")
+                st.plotly_chart(current_credit_figure(current), use_container_width=True, config={"displayModeBar": False})
+        with right:
+            with st.container(border=True):
+                st.subheader("信用风险与股价回撤共振")
+                st.plotly_chart(risk_scatter_figure(current, alerts), use_container_width=True, config={"displayModeBar": False})
+
+    st.subheader("历史趋势与风险")
+    risk_tab, pressure_tab = st.tabs(["综合风险分", "股价压力"])
+    with risk_tab:
+        if selected_risk_history.empty:
+            st.info("所选标的没有可用于综合风险评分的公开 CDS。")
+        elif selected_risk_history["valuation_date"].nunique() < 2:
+            st.caption("当前只有一个 CDS 估值日；综合风险趋势会随每日后台同步逐步积累。")
+        if not selected_risk_history.empty:
+            with st.container(border=True):
+                st.plotly_chart(
+                    risk_history_figure(selected_risk_history),
+                    use_container_width=True,
+                    config={"displayModeBar": False},
+                )
+        summary = risk_trend_summary(selected_risk_history)
+        if not summary.empty:
+            summary["风险"] = summary["level"].map(LEVEL_LABELS).fillna("⚪ 未知")
+            summary = summary.rename(
+                columns={
+                    "symbol": "代码",
+                    "score": "最新风险分",
+                    "score_delta": "较上次",
+                    "trend": "趋势",
+                    "implied_spread_bps": "估算CDS(bp)",
+                    "cds_change_5d_bps": "CDS 5期变化(bp)",
+                    "stock_drawdown_20d_pct": "股票20D回撤(%)",
+                    "price_date": "股价日期",
+                }
+            )
+            st.dataframe(
+                summary[
+                    [
+                        "风险",
+                        "代码",
+                        "最新风险分",
+                        "较上次",
+                        "趋势",
+                        "估算CDS(bp)",
+                        "CDS 5期变化(bp)",
+                        "股票20D回撤(%)",
+                        "股价日期",
+                    ]
+                ],
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "最新风险分": st.column_config.ProgressColumn(
+                        min_value=0,
+                        max_value=100,
+                        format="%.1f",
+                    ),
+                    "较上次": st.column_config.NumberColumn(format="%+.1f"),
+                    "估算CDS(bp)": st.column_config.NumberColumn(format="%.1f"),
+                    "CDS 5期变化(bp)": st.column_config.NumberColumn(format="%+.1f"),
+                    "股票20D回撤(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "股价日期": st.column_config.DateColumn(format="YYYY-MM-DD"),
+                },
+            )
+    with pressure_tab:
+        st.caption("股价压力分为综合风险模型中的权益部分：1日跌幅、5日跌幅和20日回撤合计0–30分。")
+        with st.container(border=True):
+            st.plotly_chart(
+                stock_pressure_figure(selected_stock_pressure),
+                use_container_width=True,
+                config={"displayModeBar": False},
             )
 
-    left, right = st.columns((1.05, 0.95))
-    with left:
-        with st.container(border=True):
-            st.subheader("谁的信用保护最贵？")
-            st.plotly_chart(current_credit_figure(current), use_container_width=True, config={"displayModeBar": False})
-    with right:
-        with st.container(border=True):
-            st.subheader("信用风险与股价回撤共振")
-            st.plotly_chart(risk_scatter_figure(current, alerts), use_container_width=True, config={"displayModeBar": False})
-
-    selected_history = cds[cds["symbol"].isin(symbols)].copy()
     with st.container(border=True):
         st.subheader("5Y CDS 估算走势")
-        if selected_history["valuation_date"].nunique() == 1:
+        if selected_history.empty:
+            st.info("所选标的当前没有 LCH 公开单名 CDS。")
+        elif selected_history["valuation_date"].nunique() == 1:
             st.info("免费 CDS 历史从首次运行开始积累；当前只有一个估值日，先看上方横向比较。")
         else:
             st.plotly_chart(
@@ -347,7 +587,6 @@ def main() -> None:
                 config={"displayModeBar": False},
             )
 
-    lookback_days = {"1个月": 31, "3个月": 93, "6个月": 186, "1年": 370}[lookback_label]
     stock_plot = normalized_stock_prices(stocks, symbols, lookback_days)
     with st.container(border=True):
         st.subheader("股价相对表现")
@@ -359,7 +598,7 @@ def main() -> None:
         display["预警"] = display["level"].map(LEVEL_LABELS).fillna("⚪ 未知")
         display["急跌共振"] = display["crash_warning"].map({True: "是", False: "否"})
         display["原因"] = display["reasons"].map(
-            lambda value: "；".join(value) if isinstance(value, list) else str(value)
+            lambda value: "；".join(value) if isinstance(value, (list, tuple)) else str(value)
         )
         display = display.rename(
             columns={
@@ -395,6 +634,8 @@ def main() -> None:
                 "风险中性PD(%)": st.column_config.NumberColumn(format="%.2f"),
             },
         )
+    else:
+        st.info("所选标的暂无 CDS 综合预警；请查看股价压力与相对表现。")
 
     render_methodology_expander(latest, recovery_rate)
     st.markdown(
