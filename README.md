@@ -77,6 +77,12 @@ conda activate py312aiproxy
 
 运行依赖包括 `pandas`、`requests`、`structlog`、`streamlit`、`plotly`、`supabase`、`python-dotenv`、`schedule` 和 `PyYAML`；测试使用 `pytest`。
 
+在新环境中安装完整依赖：
+
+```bash
+python -m pip install -r requirements.txt
+```
+
 项目根目录 `.env` 需要以下变量；不要把 key 写入代码或提交到 Git：
 
 ```dotenv

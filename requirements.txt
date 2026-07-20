@@ -1,0 +1,17 @@
+# Runtime dependencies
+httpx==0.28.1
+pandas==2.3.1
+plotly==6.6.0
+postgrest==2.31.0
+python-dotenv==1.2.1
+pytz==2026.1.post1
+PyYAML==6.0.3
+requests==2.32.5
+schedule==1.2.2
+streamlit==1.48.1
+structlog==26.1.0
+supabase==2.31.0
+
+# Test and lint dependencies
+pytest==9.1.1
+ruff==0.15.1
